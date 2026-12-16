@@ -1,0 +1,156 @@
+#!/bin/sh
+# Front end for a local session viewer for coding agents, built on Grafana's agento11y.
+#
+#   agent-viewer ensure                 start the local receiver unless it is running
+#   agent-viewer open                   ensure, then print and open the viewer's URL
+#   agent-viewer status                 the receiver's status
+#   agent-viewer run <host> [args]      ensure the receiver, then start the agent with capture on
+#   agent-viewer sync [options]         import existing sessions into the viewer
+#   agent-viewer extension              print the omp extension's path (omp -e "$(agent-viewer extension)")
+#
+# Hosts: pi, omp (oh-my-pi), claude (Claude Code), opencode, codex, cursor.
+# codex and cursor are untested here.
+#
+# sync options:
+#   --host <pi|omp|claude|opencode|codex|cursor|auto>   which sessions to import (default auto: every host on PATH)
+#   --since <30d|12h>                      how far back (default 30d)
+#   --dry-run                              preview the import only
+#
+# Capture attaches to a running receiver and never starts one, so `run` (or `ensure`) comes first.
+# Everything is local: see the README.
+set -eu
+
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}/coding-agent-o11y
+EXT=$DATA/ext/node_modules/@grafana/agento11y-pi
+
+need_cli() {
+  command -v agento11y >/dev/null 2>&1 || {
+    echo "agent-viewer: agento11y is not installed; run install.sh" >&2
+    exit 1
+  }
+}
+
+# The receiver is a long-lived daemon: do not let it inherit the launching
+# session's OTLP variables, which would point its own export at that session's collector.
+receiver() {
+  env -u OTEL_EXPORTER_OTLP_ENDPOINT -u OTEL_EXPORTER_OTLP_PROTOCOL -u OTEL_EXPORTER_OTLP_TIMEOUT \
+    -u OTEL_RESOURCE_ATTRIBUTES -u OTEL_TRACES_EXPORTER agento11y "$@"
+}
+
+ensure() {
+  need_cli
+  # `local status` exits 0 whether or not a receiver is running, so read its JSON.
+  if ! receiver local status --json 2>/dev/null | grep -q '"running":true'; then
+    receiver local start >/dev/null 2>&1 || {
+      echo "agent-viewer: could not start the local receiver" >&2
+      exit 1
+    }
+  fi
+}
+
+# Binary name for a host.
+binary_of() {
+  case $1 in
+    pi) echo pi ;;
+    omp) echo omp ;;
+    claude) echo claude ;;
+    opencode) echo opencode ;;
+    codex) echo codex ;;
+    cursor) echo cursor ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case $cmd in
+  ensure) ensure ;;
+  open)
+    need_cli
+    receiver local open
+    ;;
+  status)
+    need_cli
+    receiver local status
+    ;;
+  extension)
+    [ -f "$EXT/package.json" ] || exit 1
+    printf '%s\n' "$EXT"
+    ;;
+  run)
+    host=${1:-}
+    [ $# -gt 0 ] && shift
+    bin=$(binary_of "$host") || {
+      echo "usage: agent-viewer run <pi|omp|claude|opencode|codex|cursor> [args]" >&2
+      exit 2
+    }
+    if [ "$host" = cursor ]; then
+      # Cursor is a GUI app with no launcher: its hooks send to the receiver.
+      ensure
+      echo "agent-viewer: the receiver is running. Start Cursor yourself; capture uses its hooks (./install.sh --host cursor)." >&2
+      exit 0
+    fi
+    command -v "$bin" >/dev/null 2>&1 || { echo "agent-viewer: $bin is not on PATH" >&2; exit 1; }
+    if [ "$host" = codex ]; then
+      # agento11y's launcher sets up Codex's capture hooks, then starts codex.
+      # Codex asks you to trust the hooks once (/hooks inside Codex).
+      ensure
+      exec env DO_NOT_TRACK=1 agento11y codex --local -- "$@"
+    fi
+    if [ "$host" = omp ]; then
+      [ -f "$EXT/package.json" ] || { echo "agent-viewer: the extension is not installed for omp; run install.sh --host omp" >&2; exit 1; }
+      ensure
+      exec omp -e "$EXT" "$@"
+    fi
+    ensure
+    exec "$bin" "$@"
+    ;;
+  sync)
+    need_cli
+    host=auto
+    since=30d
+    dry=
+    import_flags="--all --yes"
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --host) host=${2:?--host needs pi, omp, claude, opencode, codex, cursor or auto}; shift ;;
+        --since) since=${2:?--since needs a duration}; shift ;;
+        --dry-run) dry=--dry-run; import_flags=--dry-run ;;
+        *) echo "usage: agent-viewer sync [--host pi|omp|claude|opencode|codex|cursor|auto] [--since 30d] [--dry-run]" >&2; exit 2 ;;
+      esac
+      shift
+    done
+    did=0
+    for h in pi omp claude opencode codex cursor; do
+      [ "$host" = auto ] || [ "$host" = "$h" ] || continue
+      # With auto, skip hosts that are not installed.
+      if [ "$host" = auto ]; then
+        if [ "$h" = cursor ]; then
+          command -v cursor >/dev/null 2>&1 || [ -d "$HOME/.cursor" ] || continue
+        else
+          command -v "$(binary_of "$h")" >/dev/null 2>&1 || continue
+        fi
+      fi
+      echo "== $h sessions"
+      case $h in
+        omp)
+          # shellcheck disable=SC2086
+          agent-viewer-convert-omp --since "$since" $dry
+          ;;
+        *)
+          importer=$h
+          [ "$h" = claude ] && importer=claude-code
+          # shellcheck disable=SC2086
+          DO_NOT_TRACK=1 agento11y history import "$importer" --local --since "$since" $import_flags
+          ;;
+      esac
+      did=1
+    done
+    [ "$did" = 1 ] || echo "agent-viewer: no supported agent found on PATH" >&2
+    ;;
+  *)
+    echo "usage: agent-viewer {ensure|open|status|run|sync|extension}" >&2
+    exit 2
+    ;;
+esac

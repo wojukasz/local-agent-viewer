@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Import oh-my-pi (omp) sessions into the local agento11y viewer.
+
+`agento11y history import pi` rejects omp session files: it requires the
+session header on line 1, and omp writes a fixed-width `title` record there.
+The rest of the layout is compatible. This script makes Pi-shaped copies of
+omp's top-level session files (title line dropped, a `session_info` line with
+the title appended, modification times kept) and runs the importer on them.
+The originals are never touched.
+
+Usage: agent-viewer-convert-omp [--since 30d] [--dry-run] [--convert-only]
+
+Sources: ~/.omp/agent/sessions and ~/.omp/profiles/*/agent/sessions (links
+resolved). A session present in more than one profile (a copied profile) is
+converted once, from the copy modified last.
+
+Not included: sub-agent and advisor files, and anything newer than a few
+minutes (agento11y treats those as still running). Re-running skips turns
+already imported.
+"""
+import argparse, glob, json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME", HOME + "/.local/share"), "coding-agent-o11y")
+OUT = os.path.join(DATA, "omp-as-pi")
+
+
+def session_roots():
+    seen, roots = set(), []
+    for p in sorted(glob.glob(HOME + "/.omp/profiles/*")) + [HOME + "/.omp"]:
+        s = os.path.realpath(p + "/agent/sessions")
+        if os.path.isdir(s) and s not in seen:
+            seen.add(s)
+            roots.append(s)
+    return roots
+
+
+def parse_since(text):
+    m = re.fullmatch(r"(\d+)([dh])", text)
+    if not m:
+        sys.exit("agent-viewer-convert-omp: --since is a duration like 30d or 12h")
+    return int(m.group(1)) * (86400 if m.group(2) == "d" else 3600)
+
+
+def convert(src, dst):
+    title, lines = None, []
+    with open(src, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith('{"type":"title"'):
+                try:
+                    title = json.loads(line).get("title")
+                except ValueError:
+                    pass
+                continue
+            lines.append(line)
+    if not lines or not lines[0].startswith('{"type":"session"'):
+        return False
+    if title:
+        # The importer takes a file's last activity from its last timestamped
+        # line, so the appended record borrows the previous one's timestamp.
+        stamp = "1970-01-01T00:00:00.000Z"
+        for line in reversed(lines):
+            m = re.search(r'"timestamp":"(\d{4}-[^"]+)"', line[:400])
+            if m:
+                stamp = m.group(1)
+                break
+        lines.append(json.dumps({"type": "session_info", "id": "title0", "parentId": None,
+                                 "timestamp": stamp, "name": title}, ensure_ascii=False) + "\n")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    st = os.stat(src)
+    os.utime(dst, (st.st_atime, st.st_mtime))   # recent files count as still running
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--since", default="30d")
+    ap.add_argument("--dry-run", action="store_true", help="convert, then only preview the import")
+    ap.add_argument("--convert-only", action="store_true", help="make the copies and stop")
+    args = ap.parse_args()
+
+    import time
+    cutoff = time.time() - parse_since(args.since)
+    best = {}   # session id -> (mtime, src)
+    for root in session_roots():
+        for f in glob.glob(root + "/*/*.jsonl"):
+            base = os.path.basename(f)
+            if base.startswith("__"):
+                continue
+            mt = os.path.getmtime(f)
+            if mt < cutoff:
+                continue
+            sid = base.rsplit("_", 1)[-1]
+            if sid not in best or mt > best[sid][0]:
+                best[sid] = (mt, f)
+
+    sessions = os.path.join(OUT, "sessions")
+    done = skipped = 0
+    for _, src in best.values():
+        dst = os.path.join(sessions, os.path.basename(os.path.dirname(src)), os.path.basename(src))
+        if os.path.exists(dst) and os.path.getmtime(dst) == os.path.getmtime(src):
+            skipped += 1
+            continue
+        if convert(src, dst):
+            done += 1
+    print(f"agent-viewer-convert-omp: {len(best)} sessions in range, {done} converted, {skipped} already current", file=sys.stderr)
+    if args.convert_only or not best:
+        return 0
+
+    cmd = ["agento11y", "history", "import", "pi", "--local", "--since", args.since]
+    cmd += ["--dry-run"] if args.dry_run else ["--all", "--yes"]
+    env = dict(os.environ, PI_CODING_AGENT_DIR=OUT, DO_NOT_TRACK="1")
+    return subprocess.call(cmd, env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
